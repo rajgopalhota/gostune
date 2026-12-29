@@ -16,6 +16,7 @@ class LibraryScreen extends ConsumerWidget {
     return DefaultTabController(
       length: 2,
       child: SafeArea(
+        top: false,
         child: Column(
           children: [
             AppBar(

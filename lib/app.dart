@@ -118,18 +118,22 @@ class _GosTuneAppState extends ConsumerState<GosTuneApp> {
 
     final overlayStyle = isDark
         ? const SystemUiOverlayStyle(
-            statusBarColor: Color(0x387B9FE8),
+            statusBarColor: Colors.transparent,
             statusBarIconBrightness: Brightness.light,
             statusBarBrightness: Brightness.dark,
-            systemNavigationBarColor: Color(0xFF121622),
+            systemStatusBarContrastEnforced: false,
+            systemNavigationBarColor: Colors.transparent,
             systemNavigationBarIconBrightness: Brightness.light,
+            systemNavigationBarContrastEnforced: false,
           )
         : const SystemUiOverlayStyle(
-            statusBarColor: Color(0x2EE87545),
+            statusBarColor: Colors.transparent,
             statusBarIconBrightness: Brightness.dark,
             statusBarBrightness: Brightness.light,
-            systemNavigationBarColor: Color(0xFFFFFFFF),
+            systemStatusBarContrastEnforced: false,
+            systemNavigationBarColor: Colors.transparent,
             systemNavigationBarIconBrightness: Brightness.dark,
+            systemNavigationBarContrastEnforced: false,
           );
 
     return MaterialApp(
