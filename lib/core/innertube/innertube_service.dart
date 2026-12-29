@@ -317,13 +317,14 @@ class InnerTubeService {
     );
   }
 
-  Future<StreamResolution> resolveAudioStream(String videoId) async {
+  Future<StreamResolution> resolveAudioStream(SongItem song) async {
+    final videoId = song.id;
     final clients = [
       YouTubeClientProfile.ios,
       YouTubeClientProfile.android,
-      YouTubeClientProfile.tvHtml5,
     ];
 
+    // 1. Try direct InnerTube stream only if range >= 400KB is actually readable (not 403-capped)
     for (final client in clients) {
       try {
         final res = await _post(
@@ -337,15 +338,20 @@ class InnerTubeService {
           includeVisitorData: false,
         );
         final stream = _pickBestAudioFormat(res, client.userAgent);
-        if (stream != null) return stream;
+        if (stream != null && await _probeStreamReadable(stream)) {
+          return stream;
+        }
       } catch (_) {
         // Try next client
       }
     }
 
-    // Fallback: public Piped API mirrors
+    // 2. Fallback: JioSaavn 320kbps AAC/MP4 stream matching title + artist
+    final saavnStream = await _resolveViaSaavn(song);
+    if (saavnStream != null) return saavnStream;
+
+    // 3. Fallback: public Piped API mirrors
     const pipedMirrors = [
-      'https://pipedapi.tokhmi.xyz',
       'https://api.piped.private.coffee',
       'https://pipedapi.kavin.rocks',
     ];
@@ -355,8 +361,8 @@ class InnerTubeService {
           '$base/streams/$videoId',
           options: Options(
             headers: {'Accept': 'application/json'},
-            sendTimeout: const Duration(seconds: 5),
-            receiveTimeout: const Duration(seconds: 6),
+            sendTimeout: const Duration(seconds: 4),
+            receiveTimeout: const Duration(seconds: 5),
           ),
         );
         final audioStreams = (pipedRes.data?['audioStreams'] as List?) ?? const [];
@@ -387,6 +393,130 @@ class InnerTubeService {
     }
 
     throw Exception('No playable audio stream found for $videoId');
+  }
+
+  Future<bool> _probeStreamReadable(StreamResolution stream) async {
+    try {
+      final res = await _dio.get<List<int>>(
+        stream.url,
+        options: Options(
+          headers: {
+            'User-Agent': stream.userAgent,
+            'Range': 'bytes=400000-400127',
+          },
+          responseType: ResponseType.bytes,
+          sendTimeout: const Duration(seconds: 4),
+          receiveTimeout: const Duration(seconds: 4),
+          validateStatus: (s) => s != null && s >= 200 && s < 400,
+        ),
+      );
+      return (res.data?.isNotEmpty ?? false);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<StreamResolution?> _resolveViaSaavn(SongItem song) async {
+    final cleanTitle = _cleanTrackTitle(song.title);
+    final cleanArtist = song.artist.split(',').first.split('&').first.trim();
+    final queries = <String>[
+      if (cleanArtist.isNotEmpty && cleanArtist != 'Unknown Artist') '$cleanTitle $cleanArtist',
+      cleanTitle,
+    ];
+
+    const blockedTags = ['karaoke', 'nightcore', 'slowed', 'sped up', 'instrumental', '8d', 'ringtone'];
+    final reqLower = song.title.toLowerCase();
+
+    for (final q in queries) {
+      if (q.trim().isEmpty) continue;
+      try {
+        final res = await _dio.get<Map<String, dynamic>>(
+          'https://saavn.sumit.co/api/search/songs',
+          queryParameters: {'query': q.trim(), 'limit': 8},
+          options: Options(
+            headers: {'Accept': 'application/json'},
+            sendTimeout: const Duration(seconds: 6),
+            receiveTimeout: const Duration(seconds: 8),
+          ),
+        );
+        final results = (res.data?['data']?['results'] as List?) ?? const [];
+        Map<String, dynamic>? bestItem;
+        var bestScore = -999;
+
+        for (final raw in results) {
+          if (raw is! Map<String, dynamic>) continue;
+          final downloads = raw['downloadUrl'] as List?;
+          if (downloads == null || downloads.isEmpty) continue;
+
+          final name = _decodeHtmlEntities((raw['name'] as String? ?? '')).toLowerCase();
+          final primaryArtists = ((raw['artists'] as Map?)?['primary'] as List?)
+                  ?.map((a) => (a as Map?)?['name']?.toString().toLowerCase() ?? '')
+                  .join(' ') ??
+              '';
+          final dur = (raw['duration'] as num?)?.toInt() ?? 0;
+
+          var score = 0;
+          if (name == cleanTitle.toLowerCase()) {
+            score += 50;
+          } else if (name.contains(cleanTitle.toLowerCase())) {
+            score += 25;
+          }
+          if (cleanArtist.isNotEmpty && primaryArtists.contains(cleanArtist.toLowerCase())) {
+            score += 40;
+          }
+          if (song.durationSec > 0 && dur > 0) {
+            final diff = (song.durationSec - dur).abs();
+            if (diff <= 6) {
+              score += 25;
+            } else if (diff <= 20) {
+              score += 10;
+            } else if (diff > 60) {
+              score -= 20;
+            }
+          }
+          for (final tag in blockedTags) {
+            if (name.contains(tag) && !reqLower.contains(tag)) {
+              score -= 80;
+            }
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestItem = raw;
+          }
+        }
+
+        if (bestItem != null && bestScore >= 10) {
+          final downloads = bestItem['downloadUrl'] as List;
+          final highest = downloads.last as Map<String, dynamic>;
+          final streamUrl = highest['url'] as String?;
+          if (streamUrl != null && streamUrl.isNotEmpty) {
+            return StreamResolution(
+              url: streamUrl,
+              mimeType: 'audio/mp4',
+              bitrate: 320000,
+              userAgent: YouTubeClientProfile.webRemix.userAgent,
+            );
+          }
+        }
+      } catch (_) {
+        // Try next query
+      }
+    }
+    return null;
+  }
+
+  String _cleanTrackTitle(String title) {
+    return title
+        .replaceAll(RegExp(r'\s*[\(\[].*?(official|video|audio|lyrics|hd|4k|from\s+).*?[\)\]]', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\s*\|.*$'), '')
+        .trim();
+  }
+
+  String _decodeHtmlEntities(String input) {
+    return input
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#039;', "'")
+        .replaceAll('&amp;', '&');
   }
 
   Future<LyricsResult> getLyrics(SongItem song) async {

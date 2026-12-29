@@ -185,7 +185,7 @@ class GosTuneAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
       await _player.stop();
       if (reqId != _playRequestId) return;
 
-      final stream = await _innerTube.resolveAudioStream(song.id);
+      final stream = await _innerTube.resolveAudioStream(song);
       if (reqId != _playRequestId) return;
 
       await _player.setAudioSource(
