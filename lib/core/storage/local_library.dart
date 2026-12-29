@@ -72,6 +72,11 @@ class LocalLibraryNotifier extends StateNotifier<LocalLibraryState> {
     _prefs.setString(_historyKey, jsonEncode(next.map((e) => e.toJson()).toList()));
   }
 
+  void clearHistory() {
+    state = state.copyWith(history: const []);
+    _prefs.remove(_historyKey);
+  }
+
   void recordSearch(String query) {
     final clean = query.trim();
     if (clean.isEmpty) return;

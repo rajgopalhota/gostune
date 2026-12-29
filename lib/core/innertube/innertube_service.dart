@@ -7,17 +7,21 @@ class InnerTubeService {
   InnerTubeService()
       : _dio = Dio(BaseOptions(
           baseUrl: 'https://music.youtube.com/youtubei/v1/',
-          connectTimeout: const Duration(seconds: 10),
-          receiveTimeout: const Duration(seconds: 15),
+          connectTimeout: const Duration(seconds: 8),
+          receiveTimeout: const Duration(seconds: 12),
         ));
 
   final Dio _dio;
-  String _visitorData = 'CgtsZG1ySnZiQWtSbyiMjuGSBg%3D%3D';
-  bool _visitorFetched = false;
+  String? _visitorData;
+  Future<void>? _visitorFuture;
+  final Map<String, String> _lyricsBrowseIds = {};
 
-  Future<void> _ensureVisitorData() async {
-    if (_visitorFetched) return;
-    _visitorFetched = true;
+  Future<void> _ensureVisitorData() {
+    if (_visitorData != null) return Future.value();
+    return _visitorFuture ??= _fetchVisitorData();
+  }
+
+  Future<void> _fetchVisitorData() async {
     try {
       final res = await _dio.get<String>(
         'https://music.youtube.com/sw.js_data',
@@ -42,7 +46,7 @@ class InnerTubeService {
         }
       }
     } catch (_) {
-      // Keep default visitorData
+      // Allow requests without visitorData if sw.js_data fails
     }
   }
 
@@ -51,8 +55,11 @@ class InnerTubeService {
     YouTubeClientProfile client,
     Map<String, dynamic> body, {
     String? continuation,
+    bool includeVisitorData = true,
   }) async {
-    await _ensureVisitorData();
+    if (includeVisitorData) {
+      await _ensureVisitorData();
+    }
     final gl = YouTubeClientProfile.defaultCountryCode();
     final hl = YouTubeClientProfile.defaultLanguageCode();
 
@@ -60,7 +67,7 @@ class InnerTubeService {
       'context': client.toContext(
         gl: gl,
         hl: hl,
-        visitorData: _visitorData,
+        visitorData: includeVisitorData ? _visitorData : null,
         thirdPartyEmbedUrl: client == YouTubeClientProfile.tvHtml5 && body['videoId'] != null
             ? 'https://www.youtube.com/watch?v=${body['videoId']}'
             : null,
@@ -81,11 +88,13 @@ class InnerTubeService {
         headers: {
           'Content-Type': 'application/json',
           'X-Goog-Api-Format-Version': '1',
-          'X-YouTube-Client-Name': client.clientName,
+          'X-YouTube-Client-Name': client.clientId,
           'X-YouTube-Client-Version': client.clientVersion,
-          'x-origin': 'https://music.youtube.com',
           'User-Agent': client.userAgent,
-          if (client.referer != null) 'Referer': client.referer!,
+          if (client.referer != null) ...{
+            'x-origin': 'https://music.youtube.com',
+            'Referer': client.referer!,
+          },
         },
       ),
     );
@@ -106,11 +115,13 @@ class InnerTubeService {
     final items = <MoodItem>[];
     final sections = _extractSectionListContents(data);
     for (final sec in sections) {
+      if (sec is! Map) continue;
       final grid = sec['gridRenderer'] as Map<String, dynamic>?;
       final gridItems = grid?['items'] as List?;
       if (gridItems == null) continue;
       for (final raw in gridItems) {
-        final btn = (raw as Map<String, dynamic>)['musicNavigationButtonRenderer'] as Map<String, dynamic>?;
+        if (raw is! Map<String, dynamic>) continue;
+        final btn = raw['musicNavigationButtonRenderer'] as Map<String, dynamic>?;
         if (btn == null) continue;
         final title = _runsText(btn['buttonText']);
         final browseEndpoint =
@@ -137,24 +148,60 @@ class InnerTubeService {
     return _parseBrowseShelves(data);
   }
 
-  Future<List<SongItem>> getPlaylistSongs(String playlistId) async {
-    final id = playlistId.startsWith('VL') ? playlistId : 'VL$playlistId';
+  String _normalizeBrowseId(String id) {
+    if (id.startsWith('VL') ||
+        id.startsWith('MPREb_') ||
+        id.startsWith('UC') ||
+        id.startsWith('FE')) {
+      return id;
+    }
+    return 'VL$id';
+  }
+
+  Future<List<SongItem>> getPlaylistSongs(
+    String playlistId, {
+    String fallbackThumbnail = '',
+  }) async {
+    final id = _normalizeBrowseId(playlistId);
     final data = await _post('browse', YouTubeClientProfile.webRemix, {'browseId': id});
     final songs = <SongItem>[];
-    final tabs = (((data['contents'] as Map?)?['twoColumnBrowseResultsRenderer'] as Map?)?['tabs'] as List?) ??
-        (((data['contents'] as Map?)?['singleColumnBrowseResultsRenderer'] as Map?)?['tabs'] as List?);
-    final secondary = (data['contents'] as Map?)?['twoColumnBrowseResultsRenderer']?['secondaryContents'];
+
+    final contentsRoot = data['contents'] as Map?;
+    final twoCol = contentsRoot?['twoColumnBrowseResultsRenderer'] as Map?;
+    final singleCol = contentsRoot?['singleColumnBrowseResultsRenderer'] as Map?;
+    final tabs = (twoCol?['tabs'] as List?) ?? (singleCol?['tabs'] as List?);
+    final secondary = twoCol?['secondaryContents'];
+
+    String headerThumb = fallbackThumbnail;
+    final headerSec = _extractSectionListFromTabs(tabs);
+    for (final sec in headerSec) {
+      if (sec is! Map) continue;
+      final hdr = sec['musicResponsiveHeaderRenderer'] ?? sec['musicDetailHeaderRenderer'];
+      if (hdr is Map) {
+        final t = _lastThumb(hdr['thumbnail']?['musicThumbnailRenderer']?['thumbnail']);
+        if (t.isNotEmpty) {
+          headerThumb = t;
+          break;
+        }
+      }
+    }
+
     final sections = <dynamic>[
-      ..._extractSectionListFromTabs(tabs),
+      ...headerSec,
       if (secondary is Map) ...?((secondary['sectionListRenderer'] as Map?)?['contents'] as List?),
     ];
+
     for (final sec in sections) {
       if (sec is! Map) continue;
       final shelf = (sec['musicPlaylistShelfRenderer'] ?? sec['musicShelfRenderer']) as Map?;
       final contents = shelf?['contents'] as List?;
       if (contents == null) continue;
       for (final item in contents) {
-        final song = _parseResponsiveListItem((item as Map)['musicResponsiveListItemRenderer']);
+        if (item is! Map) continue;
+        final song = _parseResponsiveListItem(
+          item['musicResponsiveListItemRenderer'],
+          fallbackThumbnail: headerThumb,
+        );
         if (song != null) songs.add(song);
       }
     }
@@ -219,6 +266,10 @@ class InnerTubeService {
     final lyricsBrowseId =
         lyricsTab?['tabRenderer']?['endpoint']?['browseEndpoint']?['browseId'] as String?;
 
+    if (videoId != null && lyricsBrowseId != null && lyricsBrowseId.isNotEmpty) {
+      _lyricsBrowseIds[videoId] = lyricsBrowseId;
+    }
+
     final queueRenderer = (watchNext?.firstOrNull as Map?)?['tabRenderer']?['content']?['musicQueueRenderer'];
     final panel = (data['continuationContents'] as Map?)?['playlistPanelContinuation'] ??
         queueRenderer?['content']?['playlistPanelRenderer'];
@@ -267,43 +318,72 @@ class InnerTubeService {
   }
 
   Future<StreamResolution> resolveAudioStream(String videoId) async {
-    // 1. Primary: IOS InnerTube client (direct ad-free audio adaptiveFormats)
-    try {
-      final iosRes = await _post('player', YouTubeClientProfile.ios, {
-        'videoId': videoId,
-        'contentCheckOk': true,
-        'racyCheckOk': true,
-      });
-      final stream = _pickBestAudioFormat(iosRes, YouTubeClientProfile.ios.userAgent);
-      if (stream != null) return stream;
-    } catch (_) {
-      // Fall through to TVHTML5 + Piped
-    }
+    final clients = [
+      YouTubeClientProfile.ios,
+      YouTubeClientProfile.android,
+      YouTubeClientProfile.tvHtml5,
+    ];
 
-    // 2. Fallback: Piped public audio stream API
-    final pipedRes = await _dio.get<Map<String, dynamic>>(
-      'https://pipedapi.kavin.rocks/streams/$videoId',
-      options: Options(headers: {'Accept': 'application/json'}),
-    );
-    final audioStreams = (pipedRes.data?['audioStreams'] as List?) ?? const [];
-    Map<String, dynamic>? best;
-    var bestBitrate = -1;
-    for (final raw in audioStreams) {
-      if (raw is! Map<String, dynamic>) continue;
-      final url = raw['url'] as String?;
-      final bitrate = (raw['bitrate'] as num?)?.toInt() ?? 0;
-      if (url != null && url.isNotEmpty && bitrate > bestBitrate) {
-        bestBitrate = bitrate;
-        best = raw;
+    for (final client in clients) {
+      try {
+        final res = await _post(
+          'player',
+          client,
+          {
+            'videoId': videoId,
+            'contentCheckOk': true,
+            'racyCheckOk': true,
+          },
+          includeVisitorData: false,
+        );
+        final stream = _pickBestAudioFormat(res, client.userAgent);
+        if (stream != null) return stream;
+      } catch (_) {
+        // Try next client
       }
     }
-    if (best != null) {
-      return StreamResolution(
-        url: best['url'] as String,
-        mimeType: best['mimeType'] as String? ?? 'audio/mp4',
-        bitrate: bestBitrate,
-        userAgent: YouTubeClientProfile.webRemix.userAgent,
-      );
+
+    // Fallback: public Piped API mirrors
+    const pipedMirrors = [
+      'https://pipedapi.tokhmi.xyz',
+      'https://api.piped.private.coffee',
+      'https://pipedapi.kavin.rocks',
+    ];
+    for (final base in pipedMirrors) {
+      try {
+        final pipedRes = await _dio.get<Map<String, dynamic>>(
+          '$base/streams/$videoId',
+          options: Options(
+            headers: {'Accept': 'application/json'},
+            sendTimeout: const Duration(seconds: 5),
+            receiveTimeout: const Duration(seconds: 6),
+          ),
+        );
+        final audioStreams = (pipedRes.data?['audioStreams'] as List?) ?? const [];
+        Map<String, dynamic>? best;
+        var bestScore = -1;
+        for (final raw in audioStreams) {
+          if (raw is! Map<String, dynamic>) continue;
+          final url = raw['url'] as String?;
+          final mime = raw['mimeType'] as String? ?? '';
+          final bitrate = (raw['bitrate'] as num?)?.toInt() ?? 0;
+          final bonus = mime.contains('mp4') ? 20000 : 0;
+          if (url != null && url.isNotEmpty && bitrate + bonus > bestScore) {
+            bestScore = bitrate + bonus;
+            best = raw;
+          }
+        }
+        if (best != null) {
+          return StreamResolution(
+            url: best['url'] as String,
+            mimeType: best['mimeType'] as String? ?? 'audio/mp4',
+            bitrate: (best['bitrate'] as num?)?.toInt() ?? 0,
+            userAgent: YouTubeClientProfile.webRemix.userAgent,
+          );
+        }
+      } catch (_) {
+        // Try next mirror
+      }
     }
 
     throw Exception('No playable audio stream found for $videoId');
@@ -333,10 +413,14 @@ class InnerTubeService {
     }
 
     try {
-      final next = await getNext(videoId: song.id);
-      if (next.lyricsBrowseId != null) {
+      var browseId = _lyricsBrowseIds[song.id];
+      if (browseId == null) {
+        final next = await getNext(videoId: song.id);
+        browseId = next.lyricsBrowseId;
+      }
+      if (browseId != null && browseId.isNotEmpty) {
         final data = await _post('browse', YouTubeClientProfile.webRemix, {
-          'browseId': next.lyricsBrowseId,
+          'browseId': browseId,
         });
         final contents = _extractSectionListContents(data);
         final text = _runsText((contents.firstOrNull as Map?)?['musicDescriptionShelfRenderer']?['description']);
@@ -381,6 +465,7 @@ class InnerTubeService {
   List<ShelfSection> _parseBrowseShelves(Map<String, dynamic> data) {
     final shelves = <ShelfSection>[];
     for (final sec in _extractSectionListContents(data)) {
+      if (sec is! Map) continue;
       final carousel = sec['musicCarouselShelfRenderer'] as Map<String, dynamic>?;
       if (carousel != null) {
         final title = _runsText(
@@ -400,6 +485,19 @@ class InnerTubeService {
         }
         if (items.isNotEmpty) {
           shelves.add(ShelfSection(title: title.isEmpty ? 'Recommended' : title, items: items));
+        }
+      }
+      final listShelf = sec['musicShelfRenderer'] as Map<String, dynamic>?;
+      if (listShelf != null) {
+        final title = _runsText(listShelf['title']);
+        final items = <SongItem>[];
+        for (final raw in (listShelf['contents'] as List? ?? const [])) {
+          if (raw is! Map) continue;
+          final parsed = _parseResponsiveListItem(raw['musicResponsiveListItemRenderer']);
+          if (parsed != null) items.add(parsed);
+        }
+        if (items.isNotEmpty) {
+          shelves.add(ShelfSection(title: title.isEmpty ? 'Tracks' : title, items: items));
         }
       }
     }
@@ -422,9 +520,14 @@ class InnerTubeService {
   SongItem? _parseTwoRowItem(Map<String, dynamic> item) {
     final nav = item['navigationEndpoint'] as Map<String, dynamic>?;
     final videoId = nav?['watchEndpoint']?['videoId'] as String?;
-    final playlistId = nav?['watchEndpoint']?['playlistId'] as String? ??
-        (nav?['browseEndpoint']?['browseId'] as String?);
+    final watchPlaylistId = nav?['watchEndpoint']?['playlistId'] as String?;
+    final browseId = nav?['browseEndpoint']?['browseId'] as String?;
+    final playlistId = watchPlaylistId ?? browseId;
     if (videoId == null && playlistId == null) return null;
+    // Skip pure artist channel cards that have no playable watch endpoint
+    if (videoId == null && playlistId != null && playlistId.startsWith('UC')) {
+      return null;
+    }
     final title = _runsText(item['title']);
     final artist = _runsText(item['subtitle']);
     final thumb = _lastThumb(item['thumbnailRenderer']?['musicThumbnailRenderer']?['thumbnail']);
@@ -438,7 +541,7 @@ class InnerTubeService {
     );
   }
 
-  SongItem? _parseResponsiveListItem(dynamic raw) {
+  SongItem? _parseResponsiveListItem(dynamic raw, {String fallbackThumbnail = ''}) {
     if (raw is! Map<String, dynamic>) return null;
     final playlistItemData = raw['playlistItemData'] as Map<String, dynamic>?;
     final overlayWatch = raw['overlay']?['musicItemThumbnailOverlayRenderer']?['content']
@@ -454,7 +557,7 @@ class InnerTubeService {
         ? _runsText(cols[1]?['musicResponsiveListItemFlexColumnRenderer']?['text'])
         : '';
     final parts = subtitle.split(' • ');
-    final artist = parts.isNotEmpty ? parts.first.trim() : 'Unknown Artist';
+    final artist = parts.isNotEmpty && parts.first.trim().isNotEmpty ? parts.first.trim() : 'Unknown Artist';
     final durationSec = parts.length >= 2 ? _parseDuration(parts.last.trim()) : 0;
     final thumb = _lastThumb(raw['thumbnail']?['musicThumbnailRenderer']?['thumbnail']);
     if (title.isEmpty) return null;
@@ -463,7 +566,7 @@ class InnerTubeService {
       id: videoId,
       title: title,
       artist: artist,
-      thumbnail: thumb,
+      thumbnail: thumb.isNotEmpty ? thumb : fallbackThumbnail,
       durationSec: durationSec,
     );
   }
