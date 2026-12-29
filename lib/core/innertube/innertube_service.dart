@@ -1,0 +1,526 @@
+import 'dart:convert';
+import 'package:dio/dio.dart';
+import 'innertube_client.dart';
+import 'innertube_models.dart';
+
+class InnerTubeService {
+  InnerTubeService()
+      : _dio = Dio(BaseOptions(
+          baseUrl: 'https://music.youtube.com/youtubei/v1/',
+          connectTimeout: const Duration(seconds: 10),
+          receiveTimeout: const Duration(seconds: 15),
+        ));
+
+  final Dio _dio;
+  String _visitorData = 'CgtsZG1ySnZiQWtSbyiMjuGSBg%3D%3D';
+  bool _visitorFetched = false;
+
+  Future<void> _ensureVisitorData() async {
+    if (_visitorFetched) return;
+    _visitorFetched = true;
+    try {
+      final res = await _dio.get<String>(
+        'https://music.youtube.com/sw.js_data',
+        options: Options(
+          headers: {'User-Agent': YouTubeClientProfile.webRemix.userAgent},
+          responseType: ResponseType.plain,
+        ),
+      );
+      final body = res.data ?? '';
+      if (body.length > 5) {
+        final decoded = jsonDecode(body.substring(5));
+        if (decoded is List && decoded.isNotEmpty) {
+          final inner = decoded[0];
+          if (inner is List && inner.length > 2 && inner[2] is List) {
+            for (final item in inner[2] as List) {
+              if (item is String && item.startsWith('Cgt')) {
+                _visitorData = item;
+                break;
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {
+      // Keep default visitorData
+    }
+  }
+
+  Future<Map<String, dynamic>> _post(
+    String endpoint,
+    YouTubeClientProfile client,
+    Map<String, dynamic> body, {
+    String? continuation,
+  }) async {
+    await _ensureVisitorData();
+    final gl = YouTubeClientProfile.defaultCountryCode();
+    final hl = YouTubeClientProfile.defaultLanguageCode();
+
+    final payload = {
+      'context': client.toContext(
+        gl: gl,
+        hl: hl,
+        visitorData: _visitorData,
+        thirdPartyEmbedUrl: client == YouTubeClientProfile.tvHtml5 && body['videoId'] != null
+            ? 'https://www.youtube.com/watch?v=${body['videoId']}'
+            : null,
+      ),
+      ...body,
+    };
+
+    final response = await _dio.post<Map<String, dynamic>>(
+      endpoint,
+      queryParameters: {
+        'key': client.apiKey,
+        'prettyPrint': false,
+        if (continuation != null) 'continuation': continuation,
+        if (continuation != null) 'ctoken': continuation,
+      },
+      data: payload,
+      options: Options(
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Format-Version': '1',
+          'X-YouTube-Client-Name': client.clientName,
+          'X-YouTube-Client-Version': client.clientVersion,
+          'x-origin': 'https://music.youtube.com',
+          'User-Agent': client.userAgent,
+          if (client.referer != null) 'Referer': client.referer!,
+        },
+      ),
+    );
+    return response.data ?? <String, dynamic>{};
+  }
+
+  Future<List<ShelfSection>> getHomeFeed() async {
+    final data = await _post('browse', YouTubeClientProfile.webRemix, {
+      'browseId': 'FEmusic_home',
+    });
+    return _parseBrowseShelves(data);
+  }
+
+  Future<List<MoodItem>> getMoodsAndGenres() async {
+    final data = await _post('browse', YouTubeClientProfile.webRemix, {
+      'browseId': 'FEmusic_moods_and_genres',
+    });
+    final items = <MoodItem>[];
+    final sections = _extractSectionListContents(data);
+    for (final sec in sections) {
+      final grid = sec['gridRenderer'] as Map<String, dynamic>?;
+      final gridItems = grid?['items'] as List?;
+      if (gridItems == null) continue;
+      for (final raw in gridItems) {
+        final btn = (raw as Map<String, dynamic>)['musicNavigationButtonRenderer'] as Map<String, dynamic>?;
+        if (btn == null) continue;
+        final title = _runsText(btn['buttonText']);
+        final browseEndpoint =
+            (btn['clickCommand'] as Map<String, dynamic>?)?['browseEndpoint'] as Map<String, dynamic>?;
+        final browseId = browseEndpoint?['browseId'] as String?;
+        if (title.isEmpty || browseId == null) continue;
+        final color = (btn['solid'] as Map<String, dynamic>?)?['leftStripeColor'] as int? ?? 0xFF6890D8;
+        items.add(MoodItem(
+          title: title,
+          browseId: browseId,
+          params: browseEndpoint?['params'] as String?,
+          stripeColor: color,
+        ));
+      }
+    }
+    return items;
+  }
+
+  Future<List<ShelfSection>> browseMoodOrCategory(String browseId, {String? params}) async {
+    final data = await _post('browse', YouTubeClientProfile.webRemix, {
+      'browseId': browseId,
+      if (params != null) 'params': params,
+    });
+    return _parseBrowseShelves(data);
+  }
+
+  Future<List<SongItem>> getPlaylistSongs(String playlistId) async {
+    final id = playlistId.startsWith('VL') ? playlistId : 'VL$playlistId';
+    final data = await _post('browse', YouTubeClientProfile.webRemix, {'browseId': id});
+    final songs = <SongItem>[];
+    final tabs = (((data['contents'] as Map?)?['twoColumnBrowseResultsRenderer'] as Map?)?['tabs'] as List?) ??
+        (((data['contents'] as Map?)?['singleColumnBrowseResultsRenderer'] as Map?)?['tabs'] as List?);
+    final secondary = (data['contents'] as Map?)?['twoColumnBrowseResultsRenderer']?['secondaryContents'];
+    final sections = <dynamic>[
+      ..._extractSectionListFromTabs(tabs),
+      if (secondary is Map) ...?((secondary['sectionListRenderer'] as Map?)?['contents'] as List?),
+    ];
+    for (final sec in sections) {
+      if (sec is! Map) continue;
+      final shelf = (sec['musicPlaylistShelfRenderer'] ?? sec['musicShelfRenderer']) as Map?;
+      final contents = shelf?['contents'] as List?;
+      if (contents == null) continue;
+      for (final item in contents) {
+        final song = _parseResponsiveListItem((item as Map)['musicResponsiveListItemRenderer']);
+        if (song != null) songs.add(song);
+      }
+    }
+    return songs;
+  }
+
+  Future<List<String>> getSearchSuggestions(String query) async {
+    if (query.trim().isEmpty) return [];
+    final data = await _post('music/get_search_suggestions', YouTubeClientProfile.webRemix, {
+      'input': query.trim(),
+    });
+    final out = <String>[];
+    final contents = data['contents'] as List?;
+    if (contents == null || contents.isEmpty) return out;
+    final section = (contents[0] as Map?)?['searchSuggestionsSectionRenderer']?['contents'] as List?;
+    if (section == null) return out;
+    for (final entry in section) {
+      final text = _runsText((entry as Map?)?['searchSuggestionRenderer']?['suggestion']);
+      if (text.isNotEmpty) out.add(text);
+    }
+    return out;
+  }
+
+  Future<List<SongItem>> searchSongs(String query) async {
+    final data = await _post('search', YouTubeClientProfile.webRemix, {
+      'query': query.trim(),
+      'params': 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D', // FILTER_SONG
+    });
+    final songs = <SongItem>[];
+    final tabs = (data['contents'] as Map?)?['tabbedSearchResultsRenderer']?['tabs'] as List?;
+    for (final sec in _extractSectionListFromTabs(tabs)) {
+      final shelf = (sec as Map?)?['musicShelfRenderer'] as Map?;
+      final contents = shelf?['contents'] as List?;
+      if (contents == null) continue;
+      for (final entry in contents) {
+        final song = _parseResponsiveListItem((entry as Map?)?['musicResponsiveListItemRenderer']);
+        if (song != null) songs.add(song);
+      }
+    }
+    return songs;
+  }
+
+  Future<NextResult> getNext({
+    String? videoId,
+    String? playlistId,
+    String? continuation,
+  }) async {
+    final data = await _post(
+      'next',
+      YouTubeClientProfile.webRemix,
+      {
+        if (videoId != null) 'videoId': videoId,
+        if (playlistId != null) 'playlistId': playlistId,
+        'isAudioOnly': true,
+      },
+      continuation: continuation,
+    );
+
+    final watchNext = (data['contents'] as Map?)?['singleColumnMusicWatchNextResultsRenderer']
+        ?['tabbedRenderer']?['watchNextTabbedResultsRenderer']?['tabs'] as List?;
+    final lyricsBrowseId =
+        (watchNext != null && watchNext.length > 1) ? watchNext[1]?['tabRenderer']?['endpoint']?['browseEndpoint']?['browseId'] as String? : null;
+
+    final queueRenderer = (watchNext?.firstOrNull as Map?)?['tabRenderer']?['content']?['musicQueueRenderer'];
+    final panel = (data['continuationContents'] as Map?)?['playlistPanelContinuation'] ??
+        queueRenderer?['content']?['playlistPanelRenderer'];
+
+    final contents = (panel as Map?)?['contents'] as List? ?? const [];
+    final items = <SongItem>[];
+    String? automixPlaylistId;
+
+    for (final raw in contents) {
+      if (raw is! Map) continue;
+      final vidRenderer = raw['playlistPanelVideoRenderer'] as Map<String, dynamic>?;
+      if (vidRenderer != null) {
+        final song = _parsePlaylistPanelVideo(vidRenderer);
+        if (song != null) items.add(song);
+      }
+      final automix = raw['automixPreviewVideoRenderer']?['content']?['automixPlaylistVideoRenderer']
+          ?['navigationEndpoint']?['watchPlaylistEndpoint']?['playlistId'] as String?;
+      if (automix != null && automix.isNotEmpty) {
+        automixPlaylistId = automix;
+      }
+    }
+
+    String? nextContinuation;
+    final continuations = panel?['continuations'] as List?;
+    if (continuations != null && continuations.isNotEmpty) {
+      nextContinuation = (continuations.first as Map?)?['nextRadioContinuationData']?['continuation'] as String? ??
+          (continuations.first as Map?)?['nextContinuationData']?['continuation'] as String?;
+    }
+
+    if (automixPlaylistId != null && items.length <= 2) {
+      final radioRes = await getNext(playlistId: automixPlaylistId);
+      return NextResult(
+        items: [...items, ...radioRes.items.where((r) => !items.any((i) => i.id == r.id))],
+        continuation: radioRes.continuation,
+        automixPlaylistId: automixPlaylistId,
+        lyricsBrowseId: lyricsBrowseId,
+      );
+    }
+
+    return NextResult(
+      items: items,
+      continuation: nextContinuation,
+      automixPlaylistId: automixPlaylistId,
+      lyricsBrowseId: lyricsBrowseId,
+    );
+  }
+
+  Future<StreamResolution> resolveAudioStream(String videoId) async {
+    // 1. Primary: IOS InnerTube client (direct ad-free audio adaptiveFormats)
+    try {
+      final iosRes = await _post('player', YouTubeClientProfile.ios, {
+        'videoId': videoId,
+        'contentCheckOk': true,
+        'racyCheckOk': true,
+      });
+      final stream = _pickBestAudioFormat(iosRes, YouTubeClientProfile.ios.userAgent);
+      if (stream != null) return stream;
+    } catch (_) {
+      // Fall through to TVHTML5 + Piped
+    }
+
+    // 2. Fallback: Piped public audio stream API
+    final pipedRes = await _dio.get<Map<String, dynamic>>(
+      'https://pipedapi.kavin.rocks/streams/$videoId',
+      options: Options(headers: {'Accept': 'application/json'}),
+    );
+    final audioStreams = (pipedRes.data?['audioStreams'] as List?) ?? const [];
+    Map<String, dynamic>? best;
+    var bestBitrate = -1;
+    for (final raw in audioStreams) {
+      if (raw is! Map<String, dynamic>) continue;
+      final url = raw['url'] as String?;
+      final bitrate = (raw['bitrate'] as num?)?.toInt() ?? 0;
+      if (url != null && url.isNotEmpty && bitrate > bestBitrate) {
+        bestBitrate = bitrate;
+        best = raw;
+      }
+    }
+    if (best != null) {
+      return StreamResolution(
+        url: best['url'] as String,
+        mimeType: best['mimeType'] as String? ?? 'audio/mp4',
+        bitrate: bestBitrate,
+        userAgent: YouTubeClientProfile.webRemix.userAgent,
+      );
+    }
+
+    throw Exception('No playable audio stream found for $videoId');
+  }
+
+  Future<LyricsResult> getLyrics(SongItem song) async {
+    // 1. Try LRCLIB for timestamped synced lyrics
+    try {
+      final res = await _dio.get<Map<String, dynamic>>(
+        'https://lrclib.net/api/get',
+        queryParameters: {
+          'track_name': song.title,
+          'artist_name': song.artist,
+          if (song.durationSec > 0) 'duration': song.durationSec,
+        },
+      );
+      final syncedRaw = res.data?['syncedLyrics'] as String?;
+      final plainRaw = res.data?['plainLyrics'] as String?;
+      if (syncedRaw != null && syncedRaw.trim().isNotEmpty) {
+        return LyricsResult(synced: _parseLrc(syncedRaw), plainText: plainRaw);
+      }
+      if (plainRaw != null && plainRaw.trim().isNotEmpty) {
+        return LyricsResult(plainText: plainRaw);
+      }
+    } catch (_) {
+      // Fallback to InnerTube static lyrics
+    }
+
+    try {
+      final next = await getNext(videoId: song.id);
+      if (next.lyricsBrowseId != null) {
+        final data = await _post('browse', YouTubeClientProfile.webRemix, {
+          'browseId': next.lyricsBrowseId,
+        });
+        final contents = _extractSectionListContents(data);
+        final text = _runsText((contents.firstOrNull as Map?)?['musicDescriptionShelfRenderer']?['description']);
+        if (text.isNotEmpty) {
+          return LyricsResult(plainText: text);
+        }
+      }
+    } catch (_) {
+      // Ignore lyrics failure
+    }
+    return const LyricsResult();
+  }
+
+  StreamResolution? _pickBestAudioFormat(Map<String, dynamic> playerJson, String userAgent) {
+    final status = (playerJson['playabilityStatus'] as Map?)?['status'] as String?;
+    if (status != 'OK') return null;
+    final formats = (playerJson['streamingData'] as Map?)?['adaptiveFormats'] as List? ?? const [];
+    Map<String, dynamic>? best;
+    var bestScore = -1;
+    for (final raw in formats) {
+      if (raw is! Map<String, dynamic>) continue;
+      final mime = raw['mimeType'] as String? ?? '';
+      final url = raw['url'] as String?;
+      if (!mime.startsWith('audio/') || url == null || url.isEmpty) continue;
+      final bitrate = (raw['bitrate'] as num?)?.toInt() ?? 0;
+      final bonus = mime.contains('mp4a') ? 20000 : 0; // Prefer AAC/m4a for widest Android/iOS compatibility
+      final score = bitrate + bonus;
+      if (score > bestScore) {
+        bestScore = score;
+        best = raw;
+      }
+    }
+    if (best == null) return null;
+    return StreamResolution(
+      url: best['url'] as String,
+      mimeType: best['mimeType'] as String? ?? 'audio/mp4',
+      bitrate: (best['bitrate'] as num?)?.toInt() ?? 0,
+      userAgent: userAgent,
+    );
+  }
+
+  List<ShelfSection> _parseBrowseShelves(Map<String, dynamic> data) {
+    final shelves = <ShelfSection>[];
+    for (final sec in _extractSectionListContents(data)) {
+      final carousel = sec['musicCarouselShelfRenderer'] as Map<String, dynamic>?;
+      if (carousel != null) {
+        final title = _runsText(
+          carousel['header']?['musicCarouselShelfBasicHeaderRenderer']?['title'],
+        );
+        final items = <SongItem>[];
+        for (final raw in (carousel['contents'] as List? ?? const [])) {
+          if (raw is! Map) continue;
+          final twoRow = raw['musicTwoRowItemRenderer'] as Map<String, dynamic>?;
+          final listRow = raw['musicResponsiveListItemRenderer'] as Map<String, dynamic>?;
+          final parsed = twoRow != null
+              ? _parseTwoRowItem(twoRow)
+              : listRow != null
+                  ? _parseResponsiveListItem(listRow)
+                  : null;
+          if (parsed != null) items.add(parsed);
+        }
+        if (items.isNotEmpty) {
+          shelves.add(ShelfSection(title: title.isEmpty ? 'Recommended' : title, items: items));
+        }
+      }
+    }
+    return shelves;
+  }
+
+  List<dynamic> _extractSectionListContents(Map<String, dynamic> data) {
+    final tabs = (data['contents'] as Map?)?['singleColumnBrowseResultsRenderer']?['tabs'] as List?;
+    final fromTabs = _extractSectionListFromTabs(tabs);
+    if (fromTabs.isNotEmpty) return fromTabs;
+    return ((data['contents'] as Map?)?['sectionListRenderer']?['contents'] as List?) ?? const [];
+  }
+
+  List<dynamic> _extractSectionListFromTabs(List? tabs) {
+    if (tabs == null || tabs.isEmpty) return const [];
+    return ((tabs.first as Map?)?['tabRenderer']?['content']?['sectionListRenderer']?['contents'] as List?) ??
+        const [];
+  }
+
+  SongItem? _parseTwoRowItem(Map<String, dynamic> item) {
+    final nav = item['navigationEndpoint'] as Map<String, dynamic>?;
+    final videoId = nav?['watchEndpoint']?['videoId'] as String?;
+    final playlistId = nav?['watchEndpoint']?['playlistId'] as String? ??
+        (nav?['browseEndpoint']?['browseId'] as String?);
+    if (videoId == null && playlistId == null) return null;
+    final title = _runsText(item['title']);
+    final artist = _runsText(item['subtitle']);
+    final thumb = _lastThumb(item['thumbnailRenderer']?['musicThumbnailRenderer']?['thumbnail']);
+    if (title.isEmpty) return null;
+    return SongItem(
+      id: videoId ?? '',
+      title: title,
+      artist: artist.isEmpty ? 'Playlist' : artist,
+      thumbnail: thumb,
+      playlistId: playlistId,
+    );
+  }
+
+  SongItem? _parseResponsiveListItem(dynamic raw) {
+    if (raw is! Map<String, dynamic>) return null;
+    final playlistItemData = raw['playlistItemData'] as Map<String, dynamic>?;
+    final overlayWatch = raw['overlay']?['musicItemThumbnailOverlayRenderer']?['content']
+        ?['musicPlayButtonRenderer']?['playNavigationEndpoint']?['watchEndpoint'] as Map<String, dynamic>?;
+    final videoId = (playlistItemData?['videoId'] as String?) ?? (overlayWatch?['videoId'] as String?);
+    if (videoId == null || videoId.isEmpty) return null;
+
+    final cols = raw['flexColumns'] as List? ?? const [];
+    final title = cols.isNotEmpty
+        ? _runsText(cols[0]?['musicResponsiveListItemFlexColumnRenderer']?['text'])
+        : '';
+    final subtitle = cols.length > 1
+        ? _runsText(cols[1]?['musicResponsiveListItemFlexColumnRenderer']?['text'])
+        : '';
+    final parts = subtitle.split(' • ');
+    final artist = parts.isNotEmpty ? parts.first.trim() : 'Unknown Artist';
+    final durationSec = parts.length >= 2 ? _parseDuration(parts.last.trim()) : 0;
+    final thumb = _lastThumb(raw['thumbnail']?['musicThumbnailRenderer']?['thumbnail']);
+    if (title.isEmpty) return null;
+
+    return SongItem(
+      id: videoId,
+      title: title,
+      artist: artist,
+      thumbnail: thumb,
+      durationSec: durationSec,
+    );
+  }
+
+  SongItem? _parsePlaylistPanelVideo(Map<String, dynamic> r) {
+    final videoId = r['videoId'] as String?;
+    if (videoId == null || videoId.isEmpty) return null;
+    final title = _runsText(r['title']);
+    final byline = _runsText(r['longBylineText'] ?? r['shortBylineText']);
+    final artist = byline.split(' • ').first.trim();
+    final durationSec = _parseDuration(_runsText(r['lengthText']));
+    final thumb = _lastThumb(r['thumbnail']);
+    if (title.isEmpty) return null;
+    return SongItem(
+      id: videoId,
+      title: title,
+      artist: artist.isEmpty ? 'Unknown Artist' : artist,
+      thumbnail: thumb,
+      durationSec: durationSec,
+    );
+  }
+
+  String _runsText(dynamic obj) {
+    if (obj is! Map) return '';
+    final runs = obj['runs'] as List?;
+    if (runs == null) return '';
+    return runs.map((r) => (r as Map?)?['text'] ?? '').join();
+  }
+
+  String _lastThumb(dynamic thumbnailObj) {
+    final list = (thumbnailObj as Map?)?['thumbnails'] as List?;
+    if (list == null || list.isEmpty) return '';
+    return (list.last as Map?)?['url'] as String? ?? '';
+  }
+
+  int _parseDuration(String text) {
+    final parts = text.split(':').map((e) => int.tryParse(e.trim())).toList();
+    if (parts.any((e) => e == null)) return 0;
+    if (parts.length == 2) return parts[0]! * 60 + parts[1]!;
+    if (parts.length == 3) return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
+    return 0;
+  }
+
+  List<LyricLine> _parseLrc(String raw) {
+    final reg = RegExp(r'\[(\d+):(\d+(?:\.\d+)?)\](.*)');
+    final out = <LyricLine>[];
+    for (final line in raw.split('\n')) {
+      final m = reg.firstMatch(line);
+      if (m == null) continue;
+      final min = int.tryParse(m.group(1)!) ?? 0;
+      final sec = double.tryParse(m.group(2)!) ?? 0;
+      final text = m.group(3)?.trim() ?? '';
+      if (text.isEmpty) continue;
+      out.add(LyricLine(
+        timestamp: Duration(milliseconds: (min * 60000 + sec * 1000).round()),
+        text: text,
+      ));
+    }
+    return out;
+  }
+}
