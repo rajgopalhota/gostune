@@ -215,8 +215,9 @@ class InnerTubeService {
 
     final watchNext = (data['contents'] as Map?)?['singleColumnMusicWatchNextResultsRenderer']
         ?['tabbedRenderer']?['watchNextTabbedResultsRenderer']?['tabs'] as List?;
+    final lyricsTab = (watchNext != null && watchNext.length > 1) ? watchNext[1] as Map? : null;
     final lyricsBrowseId =
-        (watchNext != null && watchNext.length > 1) ? watchNext[1]?['tabRenderer']?['endpoint']?['browseEndpoint']?['browseId'] as String? : null;
+        lyricsTab?['tabRenderer']?['endpoint']?['browseEndpoint']?['browseId'] as String?;
 
     final queueRenderer = (watchNext?.firstOrNull as Map?)?['tabRenderer']?['content']?['musicQueueRenderer'];
     final panel = (data['continuationContents'] as Map?)?['playlistPanelContinuation'] ??

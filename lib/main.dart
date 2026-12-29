@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'app.dart';
 import 'core/audio/gostune_audio_handler.dart';
-import 'core/innertube/innertube_service.dart';
 import 'core/providers.dart';
 
 Future<void> main() async {
